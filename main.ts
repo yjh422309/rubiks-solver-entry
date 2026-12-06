@@ -9,8 +9,10 @@
 // Coordinate move tables and BFS pruning tables are built at start-up from the
 // cubie model below; the search is IDA* driven purely by node counts (never
 // the clock), so two runs of the program produce byte-identical output.
-// The solver searches all three diagonal orientations of the cube and keeps
-// the shortest solution found within a fixed per-cube node budget.
+// The solver searches all three axes of the cube, each in both the normal and
+// the inverse orientation, enumerating phase-1 solutions at increasing depth
+// and keeping the shortest complete solution found within a fixed per-cube
+// node budget.
 //
 // Interface (program/v1): reads $MAKEFUN_INPUT_DIR/<id>/cube.txt for every
 // instance directory and writes $MAKEFUN_OUTPUT_DIR/<id>/solution.txt with a
@@ -73,6 +75,8 @@ for (let f = 0; f < 6; f++) {
   MOVES.push(q, h, compose(h, q));
 }
 const MOVE_FACE = MOVES.map((_, m) => (m / 3) | 0);
+// Opposite face of f (U<->D, R<->L, F<->B).
+const OPP = [3, 4, 5, 0, 1, 2];
 
 // ---------------------------------------------------------------------------
 // Facelet string -> cubie state. The facelet string is Kociemba's: faces
@@ -112,8 +116,7 @@ function fromFacelets(s) {
     const faces = EDGE_FACELET[i];
     const a = s[faces[0]], b = s[faces[1]];
     let cubie = EDGE_COLORS.indexOf(a + b);
-    let ori = 0;
-    if (cubie < 0) { cubie = EDGE_COLORS.indexOf(b + a); ori = 1; }
+    if (cubie < 0) cubie = EDGE_COLORS.indexOf(b + a);
     ep[i] = cubie;
     // Orientation is 0 when the cubie's primary colour (its U/D colour, or
     // its F/B colour for the slice edges — in both cases the first letter of
@@ -218,6 +221,7 @@ const flipMove = new Uint16Array(2048 * 18);
 const sliceMove = new Uint16Array(495 * 18);
 const P2_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16]; // U U2 U' D D2 D' R2 F2 L2 B2
 const P2_FACE = P2_MOVES.map((m) => MOVE_FACE[m]);
+const cpMove18 = new Uint16Array(40320 * 18);
 const cpMove2 = new Uint16Array(40320 * 10);
 const udEpMove2 = new Uint16Array(40320 * 10);
 const slicePermMove2 = new Uint8Array(24 * 10);
@@ -237,8 +241,9 @@ function buildMoveTables() {
   }
   for (let r = 0; r < 40320; r++) {
     const repC = cpRep(r), repE = udEpRep(r);
+    for (let m = 0; m < 18; m++) cpMove18[r * 18 + m] = rankPerm(compose(repC, MOVES[m]).cp);
     for (let k = 0; k < 10; k++) {
-      cpMove2[r * 10 + k] = rankPerm(compose(repC, MOVES[P2_MOVES[k]]).cp);
+      cpMove2[r * 10 + k] = cpMove18[r * 18 + P2_MOVES[k]];
       udEpMove2[r * 10 + k] = rankPerm(compose(repE, MOVES[P2_MOVES[k]]).ep.slice(0, 8));
     }
   }
@@ -263,113 +268,192 @@ function bfsPairs(sizeA, sizeB, moveA, moveB, movesPerState, startA, startB) {
     const cur = queue[head++];
     const a = (cur / sizeB) | 0, b = cur % sizeB;
     const d = table[cur] + 1;
+    const aBase = a * movesPerState, bBase = b * movesPerState;
     for (let m = 0; m < movesPerState; m++) {
-      const na = moveA[a * movesPerState + m], nb = moveB[b * movesPerState + m];
-      const ni = na * sizeB + nb;
+      const ni = moveA[aBase + m] * sizeB + moveB[bBase + m];
       if (table[ni] === 255) { table[ni] = d; queue[tail++] = ni; }
     }
   }
   return table;
 }
 
-let pruneTwistSlice, pruneFlipSlice, pruneCpSlice, pruneEpSlice;
+let pruneTwistSlice, pruneFlipSlice, pruneTwistFlip, pruneCpSlice, pruneEpSlice, cpDist2;
 function buildPruningTables() {
   pruneTwistSlice = bfsPairs(2187, 495, twistMove, sliceMove, 18, 0, SLICE_GOAL);
   pruneFlipSlice = bfsPairs(2048, 495, flipMove, sliceMove, 18, 0, SLICE_GOAL);
+  pruneTwistFlip = bfsPairs(2187, 2048, twistMove, flipMove, 18, 0, 0);
   pruneCpSlice = bfsPairs(40320, 24, cpMove2, slicePermMove2, 10, 0, 0);
   pruneEpSlice = bfsPairs(40320, 24, udEpMove2, slicePermMove2, 10, 0, 0);
+  // Phase-2 distance of the corner permutation alone (lower bound on lb2).
+  cpDist2 = new Uint8Array(40320).fill(255);
+  const q = new Int32Array(40320);
+  let head = 0, tail = 0;
+  cpDist2[0] = 0; q[tail++] = 0;
+  while (head < tail) {
+    const cur = q[head++], d = cpDist2[cur] + 1;
+    for (let k = 0; k < 10; k++) {
+      const ni = cpMove2[cur * 10 + k];
+      if (cpDist2[ni] === 255) { cpDist2[ni] = d; q[tail++] = ni; }
+    }
+  }
+}
+
+// Allowed moves given the previous two faces: no same face twice, canonical
+// order for opposite faces, no A-B-A with B opposite A. Indexed
+// [prevFace + 1][prevPrevFace + 1].
+const ALLOWED1 = [];
+const ALLOWED2 = [];
+for (let pf = -1; pf < 6; pf++) {
+  ALLOWED1.push([]); ALLOWED2.push([]);
+  for (let ppf = -1; ppf < 6; ppf++) {
+    const list1 = [], list2 = [];
+    for (let m = 0; m < 18; m++) {
+      const face = MOVE_FACE[m];
+      if (face === pf) continue;
+      if (pf === OPP[face] && face < 3) continue;
+      if (face === ppf && pf === OPP[face]) continue;
+      list1.push(m);
+    }
+    for (let k = 0; k < 10; k++) {
+      const face = P2_FACE[k];
+      if (face === pf) continue;
+      if (pf === OPP[face] && face < 3) continue;
+      if (face === ppf && pf === OPP[face]) continue;
+      list2.push(k);
+    }
+    ALLOWED1[pf + 1].push(Int8Array.from(list1));
+    ALLOWED2[pf + 1].push(Int8Array.from(list2));
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Search. Everything is budgeted by node counts, never by the clock, so the
-// output is deterministic. `budget.left` is shared across one cube's search.
+// output is deterministic. `budgetLeft` is shared across one cube's search;
+// `attemptLeft` caps a single phase-2 attempt.
 // ---------------------------------------------------------------------------
-const budget = { left: 0 };
+let budgetLeft = 0;
+let attemptLeft = 0;
 const searchStop = { stop: false };
-const MOVE_INV = MOVES.map((m) => invert(m));
-
-function applyInPlace(s, M) {
-  const ncp = new Array(8), nco = new Array(8), nep = new Array(12), neo = new Array(12);
-  for (let i = 0; i < 8; i++) { const j = M.cp[i]; ncp[i] = s.cp[j]; nco[i] = (s.co[j] + M.co[i]) % 3; }
-  for (let i = 0; i < 12; i++) { const j = M.ep[i]; nep[i] = s.ep[j]; neo[i] = (s.eo[j] + M.eo[i]) & 1; }
-  s.cp = ncp; s.co = nco; s.ep = nep; s.eo = neo;
-}
 
 // Phase 2 IDA*: fill path2 with a solution of the phase-2 coordinates within
 // `depth` moves; return true on success.
 function dfs2(cpR, epR, spR, depth, prevFace, prevPrevFace, path2) {
-  if (budget.left <= 0) return false;
-  budget.left--;
+  if (budgetLeft <= 0 || attemptLeft <= 0) return false;
+  budgetLeft--;
+  attemptLeft--;
   if (cpR === 0 && epR === 0 && spR === 0) return true;
   if (depth === 0) return false;
-  const h = Math.max(pruneCpSlice[cpR * 24 + spR], pruneEpSlice[epR * 24 + spR]);
-  if (h > depth) return false;
-  for (let k = 0; k < 10; k++) {
+  if (pruneCpSlice[cpR * 24 + spR] > depth) return false;
+  if (pruneEpSlice[epR * 24 + spR] > depth) return false;
+  const allowed = ALLOWED2[prevFace + 1][prevPrevFace + 1];
+  for (let i = 0; i < allowed.length; i++) {
+    const k = allowed[i];
     const face = P2_FACE[k];
-    if (face === prevFace) continue;
-    if (face === prevPrevFace && prevFace === (face + 3) % 6) continue;
     path2.push(P2_MOVES[k]);
     if (dfs2(cpMove2[cpR * 10 + k], udEpMove2[epR * 10 + k], slicePermMove2[spR * 10 + k], depth - 1, face, prevFace, path2)) return true;
     path2.pop();
-    if (budget.left <= 0) return false;
+    if (budgetLeft <= 0 || attemptLeft <= 0) return false;
   }
   return false;
 }
 
-// Phase 1 DFS: enumerate every move sequence of exactly `depth` moves that
-// reaches the phase-1 goal coordinates, calling cb(state, path1) on each.
-function dfs1(tw, fl, sl, depth, prevFace, prevPrevFace, state, path1, cb) {
-  if (budget.left <= 0 || searchStop.stop) return;
-  budget.left--;
+// Phase 1 DFS on coordinates only: enumerate every move sequence of exactly
+// `depth` moves that reaches the phase-1 goal coordinates, calling
+// onSolution() (which reads the shared path1 array) on each.
+// Deterministic move-order variants for diversified deep restarts.
+function shuffledAllowed(seed) {
+  let a = seed >>> 0;
+  const rand = () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return ALLOWED1.map((row) => row.map((list) => {
+    const arr = Array.from(list);
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = (rand() * (i + 1)) | 0;
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return Int8Array.from(arr);
+  }));
+}
+let allowed1 = ALLOWED1;
+const path1 = new Int8Array(32);
+let path1Len = 0;
+let onPhase1Solution = null;
+let leafCpR = 0;
+function dfs1(tw, fl, sl, cpR, depth, prevFace, prevPrevFace) {
+  if (budgetLeft <= 0 || searchStop.stop) return;
+  budgetLeft--;
   if (depth === 0) {
-    if (tw === 0 && fl === 0 && sl === SLICE_GOAL) cb(state, path1);
+    if (tw === 0 && fl === 0 && sl === SLICE_GOAL) { leafCpR = cpR; onPhase1Solution(); }
     return;
   }
-  const h = Math.max(pruneTwistSlice[tw * 495 + sl], pruneFlipSlice[fl * 495 + sl]);
-  if (h > depth) return;
-  for (let m = 0; m < 18; m++) {
-    const face = MOVE_FACE[m];
-    if (face === prevFace) continue;
-    if (face === prevPrevFace && prevFace === (face + 3) % 6) continue;
-    applyInPlace(state, MOVES[m]);
-    path1.push(m);
-    dfs1(twistMove[tw * 18 + m], flipMove[fl * 18 + m], sliceMove[sl * 18 + m], depth - 1, face, prevFace, state, path1, cb);
-    path1.pop();
-    applyInPlace(state, MOVE_INV[m]);
-    if (budget.left <= 0 || searchStop.stop) return;
+  if (depth < 12) {
+    if (pruneTwistSlice[tw * 495 + sl] > depth) return;
+    if (pruneFlipSlice[fl * 495 + sl] > depth) return;
+    if (pruneTwistFlip[tw * 2048 + fl] > depth) return;
   }
+  const twBase = tw * 18, flBase = fl * 18, slBase = sl * 18, cpBase = cpR * 18;
+  const allowed = allowed1[prevFace + 1][prevPrevFace + 1];
+  for (let i = 0; i < allowed.length; i++) {
+    const m = allowed[i];
+    path1[path1Len++] = m;
+    dfs1(twistMove[twBase + m], flipMove[flBase + m], sliceMove[slBase + m], cpMove18[cpBase + m], depth - 1, MOVE_FACE[m], prevFace);
+    path1Len--;
+    if (budgetLeft <= 0 || searchStop.stop) return;
+  }
+}
+
+function stateAfter(s, moves) {
+  let st = s;
+  for (const m of moves) st = compose(st, MOVES[m]);
+  return st;
 }
 
 // Search one orientation of the cube; return the best move list found in that
 // orientation's frame with length < bestLen, or null. Phase-2 is attempted
 // the moment each phase-1 solution is enumerated, so improvements bank early
 // and shrink the limits of everything that follows.
-function searchOrientation(s, bestLen) {
+const P2_ATTEMPT_CAP = Number(process.env.P2CAP ?? 300000);
+function searchOrientation(s, bestLen, d1Min, margin) {
   const tw = twistOf(s.co), fl = flipOf(s.eo), sl = sliceOf(s.ep);
-  const lb1 = Math.max(pruneTwistSlice[tw * 495 + sl], pruneFlipSlice[fl * 495 + sl]);
+  const lb1 = Math.max(
+    pruneTwistSlice[tw * 495 + sl],
+    pruneFlipSlice[fl * 495 + sl],
+    pruneTwistFlip[tw * 2048 + fl],
+  );
   let localBest = bestLen;
   let found = null;
-  for (let d1 = lb1; d1 < localBest && budget.left > 0; d1++) {
+  onPhase1Solution = () => {
+    if (path1Len + cpDist2[leafCpR] >= localBest) return;
+    const st = stateAfter(s, Array.from(path1.subarray(0, path1Len)));
+    const cpR = leafCpR;
+    const epR = rankPerm(st.ep.slice(0, 8));
+    const spR = rankPerm([st.ep[8] - 8, st.ep[9] - 8, st.ep[10] - 8, st.ep[11] - 8]);
+    const lb2 = Math.max(pruneCpSlice[cpR * 24 + spR], pruneEpSlice[epR * 24 + spR]);
+    let lim = localBest - path1Len - 1;
+    while (lim >= lb2 && budgetLeft > 0) {
+      attemptLeft = P2_ATTEMPT_CAP;
+      const path2 = [];
+      if (!dfs2(cpR, epR, spR, lim, -1, -1, path2)) break;
+      localBest = path1Len + path2.length;
+      found = Array.from(path1.subarray(0, path1Len)).concat(path2);
+      if (path2.length === 0) { searchStop.stop = true; break; }
+      lim = path2.length - 1; // try to shorten this phase 2 further
+    }
+  };
+  let maxD1Done = d1Min - 1;
+  for (let d1 = Math.max(lb1, d1Min); d1 < localBest - margin && budgetLeft > 0; d1++) {
     searchStop.stop = false;
-    const state = { cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() };
-    dfs1(tw, fl, sl, d1, -1, -1, state, [], (st, p1) => {
-      const cpR = rankPerm(st.cp);
-      const epR = rankPerm(st.ep.slice(0, 8));
-      const spR = rankPerm([st.ep[8] - 8, st.ep[9] - 8, st.ep[10] - 8, st.ep[11] - 8]);
-      const lb2 = Math.max(pruneCpSlice[cpR * 24 + spR], pruneEpSlice[epR * 24 + spR]);
-      for (let lim = lb2; lim <= localBest - p1.length - 1 && budget.left > 0; lim++) {
-        const path2 = [];
-        if (dfs2(cpR, epR, spR, lim, -1, -1, path2)) {
-          localBest = p1.length + path2.length;
-          found = p1.concat(path2);
-          if (localBest <= d1) searchStop.stop = true; // phase 2 added 0: unbeatable at this d1
-          break;
-        }
-      }
-    });
+    path1Len = 0;
+    dfs1(tw, fl, sl, rankPerm(s.cp), d1, -1, -1);
+    if (budgetLeft > 0) maxD1Done = d1;
     if (found && localBest <= lb1) break; // matches the orientation's lower bound
   }
-  return found;
+  onPhase1Solution = null;
+  return { found, maxD1Done };
 }
 
 // The three diagonal orientations: relabel faces by sigma (U->R->F->U,
@@ -385,51 +469,92 @@ function relabelSolvedString(faceMap) {
 }
 const ROT1 = fromFacelets(relabelSolvedString(SIGMA_FACE));
 const ROTATIONS = [null, ROT1, compose(ROT1, ROT1)]; // null = identity
+const BACK_MAPS = [[0, 1, 2, 3, 4, 5], SIGMA_FACE_INV, SIGMA_FACE];
 
 function translateMoves(moves, faceMap) {
   return moves.map((m) => faceMap[MOVE_FACE[m]] * 3 + (m % 3));
 }
 
-function stateAfter(s, moves) {
-  let st = { cp: s.cp.slice(), co: s.co.slice(), ep: s.ep.slice(), eo: s.eo.slice() };
-  for (const m of moves) st = compose(st, MOVES[m]);
-  return st;
+function invertMoves(moves) {
+  const out = [];
+  for (let i = moves.length - 1; i >= 0; i--) {
+    const m = moves[i], kind = m % 3;
+    out.push(MOVE_FACE[m] * 3 + (kind === 1 ? 1 : 2 - kind));
+  }
+  return out;
 }
 
-const NODE_BUDGET = 6000000;
+const NODE_BUDGET = Number(process.env.BUDGET ?? 75000000);
 
 function solveState(s0) {
   if (isSolved(s0)) return [];
+  // Build the six orientations: 3 axes x {normal, inverse}.
+  const orients = [];
+  for (let axis = 0; axis < 3; axis++) {
+    const rot = ROTATIONS[axis];
+    const sAxis = rot === null ? s0 : compose(compose(invert(rot), s0), rot);
+    for (const inv of [false, true]) {
+      const s = inv ? invert(sAxis) : sAxis;
+      const tw = twistOf(s.co), fl = flipOf(s.eo), sl = sliceOf(s.ep);
+      const lb1 = Math.max(
+        pruneTwistSlice[tw * 495 + sl],
+        pruneFlipSlice[fl * 495 + sl],
+        pruneTwistFlip[tw * 2048 + fl],
+      );
+      orients.push({ axis, inv, s, lb1, maxD1Done: -1 });
+    }
+  }
+  orients.sort((a, b) => a.lb1 - b.lb1);
+
   let best = null;
-  let bestLen = 23; // only solutions of at most 22 moves can matter
-  budget.left = NODE_BUDGET;
-  for (let o = 0; o < 3; o++) {
-    if (budget.left <= 0) break;
-    const rot = ROTATIONS[o];
-    const s = rot === null ? s0 : compose(compose(invert(rot), s0), rot);
-    const sliceBudget = o === 2 ? budget.left : Math.floor(budget.left * (o === 0 ? 0.5 : 0.5));
-    const saved = budget.left;
-    budget.left = sliceBudget;
-    const found = searchOrientation(s, bestLen);
-    budget.left = saved - (sliceBudget - budget.left);
-    if (found) {
-      const backMap = o === 0 ? [0, 1, 2, 3, 4, 5] : o === 1 ? SIGMA_FACE_INV : SIGMA_FACE;
-      let candidate = translateMoves(found, backMap);
-      if (!isSolved(stateAfter(s0, candidate))) {
-        candidate = translateMoves(found, o === 1 ? SIGMA_FACE : SIGMA_FACE_INV);
-      }
-      if (isSolved(stateAfter(s0, candidate)) && candidate.length < bestLen) {
-        best = candidate;
-        bestLen = candidate.length;
+  let bestLen = 21; // God's number is 20; only solutions of at most 20 matter
+  let pool = NODE_BUDGET;
+
+  const runPass = (margin, sliceCap, d1MinOf) => {
+    for (let i = 0; i < orients.length && pool > 0 && bestLen > 14; i++) {
+      const o = orients[i];
+      const remaining = orients.length - i;
+      const slice = Math.min(sliceCap, Math.floor(pool / remaining));
+      if (slice <= 0) continue;
+      budgetLeft = slice;
+      const { found, maxD1Done } = searchOrientation(o.s, bestLen, d1MinOf(o), margin);
+      pool -= slice - budgetLeft;
+      if (maxD1Done > o.maxD1Done) o.maxD1Done = maxD1Done;
+      if (found) {
+        const seq = o.inv ? invertMoves(found) : found;
+        let candidate = translateMoves(seq, BACK_MAPS[o.axis]);
+        if (!isSolved(stateAfter(s0, candidate))) {
+          const altMap = o.axis === 1 ? SIGMA_FACE : SIGMA_FACE_INV;
+          candidate = translateMoves(seq, altMap);
+        }
+        if (isSolved(stateAfter(s0, candidate)) && candidate.length < bestLen) {
+          best = candidate;
+          bestLen = candidate.length;
+        }
       }
     }
-    if (bestLen <= 15) break; // at or under every par in this competition
+  };
+
+  // Greedy pass: shallow phase-1 depths only, bank a good incumbent cheaply.
+  runPass(9, 2000000, () => 0);
+  // Main pass: continue from the next phase-1 depth in each orientation.
+  runPass(6, Infinity, (o) => o.maxD1Done + 1);
+  // Deep restarts: deeper phase-1 levels are budget-truncated, so explore
+  // different subsets via shuffled move orders.
+  const deepRounds = Number(process.env.DEEP ?? 6);
+  for (let r = 0; r < deepRounds && pool > 0 && bestLen > 14; r++) {
+    allowed1 = shuffledAllowed(1234567 + r * 99991);
+    const margin = r < deepRounds / 2 ? 5 : 4;
+    const sliceCap = Math.floor(pool / ((deepRounds - r) * orients.length)) * 2;
+    runPass(margin, sliceCap, (o) => o.maxD1Done + 1);
   }
+  allowed1 = ALLOWED1;
+
   if (best === null) {
     // Fallback: a plain first-solution two-phase search in the plain
     // orientation with a fresh budget, so the entry always answers.
-    budget.left = NODE_BUDGET;
-    const found = searchOrientation(s0, 100);
+    budgetLeft = NODE_BUDGET;
+    const { found } = searchOrientation(s0, 100, 0, 0);
     if (found && isSolved(stateAfter(s0, found))) best = found;
   }
   return best ?? [];
